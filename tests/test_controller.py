@@ -524,6 +524,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(received, [b""])
 
     def test_isolated_client_entry_prints_status(self):
+        if os.path.exists(app.SOCKET_PATH):
+            self.skipTest(f"a live OmaFans daemon owns {app.SOCKET_PATH}; status would report it")
         result = subprocess.run(
             [sys.executable, "-I", "-S", str(Path(app.__file__).resolve()), "status"],
             check=False, capture_output=True, text=True, timeout=5,
