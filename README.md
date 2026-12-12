@@ -42,8 +42,8 @@ control. See [verification scope](docs/SECURITY_REVIEW.md).
 >
 > **Return to firmware Auto:** `sudo systemctl stop omafans.service` (the service
 > releases control on stop). If the daemon is not responding, run
-> `echo level auto | sudo tee /proc/acpi/ibm/fan`. To disable control completely, run
-> `sudo /usr/bin/python3 -I -S scripts/setup.py remove` and reboot.
+> `echo level auto | sudo tee /proc/acpi/ibm/fan`. To disable control completely,
+> follow [Remove](#remove) and reboot.
 >
 > **Overheat safeguard limit:** at 92°C on ThinkPad `temp1_input` **or** a
 > trusted CPU sensor (`coretemp` / `k10temp`), OmaFans requests level 7, the
@@ -69,14 +69,10 @@ control. See [verification scope](docs/SECURITY_REVIEW.md).
 # 1. Monitoring only (no root, no kernel changes)
 omarchy plugin add https://github.com/thebytorsnowdog/OmaFans.git
 omarchy plugin enable community.omafans --section right
-
-# 2. Optional fan control: preview, install, then reboot
-cd ~/.config/omarchy/plugins/community.omafans
-python3 scripts/setup.py install --user "$(id -un)" --dry-run
-sudo /usr/bin/python3 -I -S scripts/setup.py install --user "$(id -un)" --enable-kernel-control
 ```
 
-Read [Optional fan control](#optional-fan-control) before step 2. To uninstall, see [Remove](#remove).
+For the privileged component, follow [Optional fan control](#optional-fan-control).
+To uninstall, see [Remove](#remove).
 
 ## Requirements
 
@@ -120,33 +116,59 @@ does not install a service or enable kernel fan control.
 
 Only one fan controller should run. Disable any existing controller before
 starting OmaFans. The installer refuses installation while a known conflicting
-service is active. Unknown controllers and firmware-specific behavior cannot
+service is active. Unknown controllers and firmware-specific behaviour cannot
 be detected reliably.
 
-From the installed plugin directory, inspect `omafans.py`, `scripts/setup.py`
-and `system/omafans.service`, then preview the installation:
+### Verify the release inputs and run setup
+
+Obtain the expected SHA-256 digests for `scripts/setup.py`, `omafans.py` and
+`system/omafans.service` through a trusted channel for the same release, or
+derive them from an independently authenticated copy of that release. A digest
+calculated only from the plugin checkout cannot establish its provenance.
+Inspect all three files after verifying them. Stop if a trusted reference is
+unavailable or any check fails.
+
+Run this block in Bash from the directory containing those release files.
+Replace the three placeholders with the trusted digests. The block verifies
+the files without elevation, previews the install, then verifies the exact
+copies in a private root-owned directory before running any project code as
+root. Omit `--enable-kernel-control` if the kernel setting is already active.
 
 ```bash
-cd ~/.config/omarchy/plugins/community.omafans
-python3 scripts/setup.py install --user "$(id -un)" --dry-run
+(
+  set -euo pipefail
+  checksums=$(cat <<'SUMS'
+SETUP_SHA256  scripts/setup.py
+DAEMON_SHA256  omafans.py
+UNIT_SHA256  system/omafans.service
+SUMS
+  )
+  action=(install --user "$(id -un)" --enable-kernel-control)
+  printf '%s\n' "$checksums" | /usr/bin/sha256sum --check --strict
+  /usr/bin/python3 -I -S scripts/setup.py "${action[@]}" --dry-run
+
+  release=$(sudo /usr/bin/mktemp -d /root/omafans-release.XXXXXXXXXX)
+  trap 'sudo /usr/bin/rm -rf -- "$release"' EXIT
+  sudo /usr/bin/install -d -m 0700 "$release/scripts" "$release/system"
+  sudo /usr/bin/install -m 0644 scripts/setup.py "$release/scripts/setup.py"
+  sudo /usr/bin/install -m 0644 omafans.py "$release/omafans.py"
+  sudo /usr/bin/install -m 0644 system/omafans.service "$release/system/omafans.service"
+  printf '%s\n' "$checksums" | sudo /usr/bin/sh -c \
+    'cd "$1" && exec /usr/bin/sha256sum --check --strict' sh "$release"
+  sudo /usr/bin/python3 -I -S "$release/scripts/setup.py" "${action[@]}"
+)
 ```
 
-To install the root-owned daemon and opt into the kernel driver setting:
-
-```bash
-sudo /usr/bin/python3 -I -S scripts/setup.py install --user "$(id -un)" --enable-kernel-control
-```
-
-This enables the service for the next boot; it does not start it immediately.
-Reboot to apply the kernel option. If fan control was already enabled, omit
-`--enable-kernel-control` and explicitly start the installed service:
+Setup enables OmaFans for the next boot. Reboot to apply the kernel option if
+you installed it. If kernel fan control is already enabled, you can start
+OmaFans manually before the next boot:
 
 ```bash
 sudo systemctl start omafans.service
 systemctl status omafans.service
 ```
 
-The daemon authorizes exactly the desktop account chosen during installation.
+The daemon authorises exactly the desktop account chosen during installation.
 There are no passwordless sudo rules, polkit grants or world-writable hardware
 files. Installation records only the account's numeric UID and primary GID in
 a private root-owned configuration on that machine.
@@ -214,18 +236,20 @@ panel.
 omarchy plugin update community.omafans
 ```
 
-The root-owned daemon is deliberately not updated by the shell plugin. After
-reviewing changes, rerun the setup command without `--enable-kernel-control`,
-then explicitly start `omafans.service`. The installer stops a running OmaFans
-daemon before replacing it. A failed installation stays stopped for diagnosis.
+The shell plugin and root-owned daemon update separately. To update the daemon,
+repeat verification and setup without `--enable-kernel-control`. The installer
+stages the files before stopping a running OmaFans daemon. If replacement,
+systemd reload or enablement fails, it restores the prior files and boot
+enablement, then attempts to reload systemd again. A daemon stopped during
+setup can be started manually before the next boot.
 
 ## Remove
 
-If the system component was installed, remove it **before** the plugin:
+If the system component was installed, remove it **before** the plugin.
+Repeat [release verification and setup](#verify-the-release-inputs-and-run-setup)
+with `action=(remove)` in the Bash block. Then remove the widget:
 
 ```bash
-cd ~/.config/omarchy/plugins/community.omafans
-sudo /usr/bin/python3 -I -S scripts/setup.py remove
 omarchy plugin remove community.omafans
 ```
 
@@ -266,6 +290,7 @@ unprivileged Python helper; it never invokes privilege elevation.
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 -m unittest -v test_audit_regression
 python3 scripts/check_release.py
 omarchy plugin validate .
 ```

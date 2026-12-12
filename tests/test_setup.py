@@ -71,7 +71,7 @@ class SetupTests(unittest.TestCase):
         def fake_systemctl(*args, **kwargs):
             calls.append(args)
             return SimpleNamespace(returncode=3 if args[0] == "is-active" else 0, stdout=b"success\n")
-        def fixture_directory(path):
+        def fixture_directory(path, **kwargs):
             path.mkdir(parents=True, exist_ok=True)
         # Ownership checks are tested separately; no root operations are used.
         with patch.object(setup.pwd, "getpwnam", return_value=self.account), patch.object(setup, "systemctl", side_effect=fake_systemctl), patch.object(setup, "safe_directory", side_effect=fixture_directory), patch.object(setup, "safe_destination"), patch("builtins.print") as printed:
@@ -84,6 +84,7 @@ class SetupTests(unittest.TestCase):
         self.assertIn("Reboot to clear its kernel option", " ".join(str(item) for item in printed.call_args_list))
         for path in (setup.UNIT, setup.MODPROBE, setup.LIB, setup.CONFIG):
             self.assertFalse(path.exists())
+        self.assertEqual(calls.count(("enable", "omafans.service")), 2)
         self.assertIn(("disable", "--now", "omafans.service"), calls)
 
     def test_edited_modprobe_file_does_not_block_daemon_removal(self):
