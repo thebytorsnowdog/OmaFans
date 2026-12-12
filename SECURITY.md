@@ -41,8 +41,13 @@ remain latched until explicit service restart.
 The daemon does not read control state from user-writable files. Its private
 root-owned configuration is checked for ownership, file type, mode, hardlinks,
 size and final-component symlinks. The parent directory is protected by the
-installer. Privileged setup uses fixed destination paths, protected ancestor
-directories, atomic replacement, and fixed `systemctl` argument arrays.
+installer. Verify the three release files against a trusted reference and
+check the protected copies before running privileged setup. The installer
+uses fixed destination paths, protected ancestor directories and fixed
+`systemctl` arguments. It stages replacements and rolls back files and boot
+enablement if publishing, reloading systemd or enabling the service fails.
+Setup enables the service for the next boot. To run it sooner, start it
+manually. See [release verification](README.md#verify-the-release-inputs-and-run-setup).
 
 ## Scope and residual risks
 

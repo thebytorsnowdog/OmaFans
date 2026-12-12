@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.python-version == '3.12' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -25,6 +25,7 @@ jobs:
       - name: Python regressions and repository contract
         run: |
           python -m unittest discover -s tests -v
+          python -m unittest -v test_audit_regression
           python scripts/check_release.py
       - name: Python source security
         if: matrix.python-version == '3.12'

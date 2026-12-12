@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Explicit install/remove for the privileged component; never run by QML."""
 import argparse
+import fcntl
 import json
 import os
 import pwd
@@ -12,7 +13,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parent.parent
+SETUP_SCRIPT = Path(__file__).absolute()
+SOURCE = SETUP_SCRIPT.parent.parent
 LIB = Path("/usr/local/lib/omafans")
 CONFIG = Path("/etc/omafans")
 UNIT = Path("/etc/systemd/system/omafans.service")
@@ -30,11 +32,15 @@ def systemctl(*args, check=True):
     )
 
 
-def safe_directory(path):
+def safe_directory(path, *, created=None, require_existing=False):
     # All ancestors must already be trusted; never follow a redirected directory.
     for parent in reversed((path, *path.parents)):
         if not parent.exists() and not parent.is_symlink():
+            if require_existing:
+                raise ValueError(f"Required directory is missing: {parent}")
             parent.mkdir(mode=0o755)
+            if created is not None:
+                created.append(parent)
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("Installation directory is not root-owned and protected")
@@ -47,9 +53,7 @@ def safe_destination(path):
             raise ValueError("Unsafe installation destination")
 
 
-def atomic_write(path, data, mode):
-    safe_directory(path.parent)
-    safe_destination(path)
+def stage_file(path, data, mode):
     fd, temporary = tempfile.mkstemp(prefix=".omafans-", dir=path.parent)
     temporary_path = Path(temporary)
     try:
@@ -58,16 +62,107 @@ def atomic_write(path, data, mode):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary_path = None
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+    except (OSError, KeyboardInterrupt):
+        temporary_path.unlink(missing_ok=True)
+        raise
+    return temporary_path
+
+
+def sync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
     finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+        os.close(directory)
+
+
+def publish_install(files):
+    created = []
+    staged = {}
+    backups = {}
+    published = []
+    failure = None
+    cleanup_errors = []
+    boot_link = UNIT.parent / "multi-user.target.wants" / UNIT.name
+    enable_attempted = False
+    try:
+        for path in files:
+            safe_directory(path.parent, created=created)
+            safe_destination(path)
+        if MODPROBE in files and MODPROBE.exists() and MODPROBE.read_bytes() != KERNEL_OPTION:
+            raise ValueError("Refusing to overwrite an unmanaged modprobe file")
+        for path, (data, mode) in files.items():
+            staged[path] = stage_file(path, data, mode)
+
+        active = systemctl("is-active", "--quiet", "omafans.service", check=False)
+        if active.returncode == 0:
+            systemctl("stop", "omafans.service")
+        elif active.returncode not in (3, 4):
+            raise ValueError("Unable to inspect existing OmaFans service")
+        for path, temporary in staged.items():
+            if path.exists():
+                # Preserve the original inode and metadata after the daemon has stopped.
+                backup = temporary.with_suffix(".old")
+                os.link(path, backup)
+                backups[path] = backup
+        for path, temporary in staged.items():
+            os.replace(temporary, path)
+            published.append(path)
+            sync_directory(path.parent)
+        systemctl("daemon-reload")
+        # Enable can create the boot link before returning an error. Record the
+        # existing link so rollback never removes prior boot enablement.
+        wants_existed = boot_link.parent.exists() or boot_link.parent.is_symlink()
+        if wants_existed:
+            safe_directory(boot_link.parent, require_existing=True)
+        link_existed = boot_link.exists() or boot_link.is_symlink()
+        enable_attempted = True
+        systemctl("enable", "omafans.service")
+    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        failure = exc
+        if enable_attempted:
+            try:
+                if not link_existed and boot_link.is_symlink():
+                    target = boot_link.parent / boot_link.readlink()
+                    if Path(os.path.abspath(target)) == UNIT:
+                        boot_link.unlink()
+                        sync_directory(boot_link.parent)
+                if not wants_existed and boot_link.parent.is_dir() and not any(boot_link.parent.iterdir()):
+                    created.append(boot_link.parent)
+            except OSError as error:
+                cleanup_errors.append(f"restoring boot enablement: {error}")
+        for path in reversed(published):
+            backup = backups.pop(path, None)
+            try:
+                if backup is None:
+                    path.unlink()
+                else:
+                    os.replace(backup, path)
+                sync_directory(path.parent)
+            except OSError as error:
+                cleanup_errors.append(f"restoring {path}: {error}")
+
+    for temporary in (*staged.values(), *backups.values()):
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as error:
+            cleanup_errors.append(f"removing {temporary}: {error}")
+    if failure is not None:
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except OSError as error:
+                cleanup_errors.append(f"removing {directory}: {error}")
+        if published:
+            try:
+                systemctl("daemon-reload")
+            except (OSError, subprocess.SubprocessError) as error:
+                cleanup_errors.append(f"reloading systemd after rollback: {error}")
+        if cleanup_errors:
+            raise ValueError(f"{failure}. Rollback incomplete: {'; '.join(cleanup_errors)}") from failure
+        raise failure
+    if cleanup_errors:
+        raise ValueError(f"Files installed, but cleanup failed: {'; '.join(cleanup_errors)}")
 
 
 def install(user, enable_kernel, dry_run):
@@ -92,22 +187,8 @@ def install(user, enable_kernel, dry_run):
             raise ValueError("Another fan controller is active; disable it before installing OmaFans")
         if result.returncode not in (3, 4):
             raise ValueError("Unable to verify conflicting fan controllers")
-    # Preflight every destination before changing any files.
-    for path in files:
-        safe_directory(path.parent)
-        safe_destination(path)
-    if enable_kernel and MODPROBE.exists() and MODPROBE.read_bytes() != KERNEL_OPTION:
-        raise ValueError("Refusing to overwrite an unmanaged modprobe file")
-    active = systemctl("is-active", "--quiet", "omafans.service", check=False)
-    if active.returncode == 0:
-        systemctl("stop", "omafans.service")
-    elif active.returncode not in (3, 4):
-        raise ValueError("Unable to inspect existing OmaFans service")
-    for path, (data, mode) in files.items():
-        atomic_write(path, data, mode)
-    systemctl("daemon-reload")
-    systemctl("enable", "omafans.service")
-    print("Installed. Start omafans.service explicitly after reviewing setup and hardware compatibility.")
+    publish_install(files)
+    print("Installed and enabled for the next boot. To run OmaFans before then, start omafans.service manually.")
     if enable_kernel:
         print("Kernel option installed. Reboot to apply; do not unload the driver on a running laptop.")
 
@@ -171,10 +252,29 @@ def main(argv=None):
     if not args.dry_run and os.geteuid() != 0:
         parser.error("Run the reviewed setup script as root, or use --dry-run")
     try:
+        if args.dry_run:
+            if args.action == "install":
+                install(args.user, args.enable_kernel_control, True)
+            else:
+                remove(True)
+            return 0
+        inputs = [SETUP_SCRIPT]
         if args.action == "install":
-            install(args.user, args.enable_kernel_control, args.dry_run)
-        else:
-            remove(args.dry_run)
+            inputs.extend((SOURCE / "omafans.py", SOURCE / "system/omafans.service"))
+        for path in inputs:
+            safe_directory(path.parent, require_existing=True)
+            safe_destination(path)
+        # Serialise privileged install and removal across separate invocations.
+        safe_directory(UNIT.parent, require_existing=True)
+        lock = os.open(UNIT.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.action == "install":
+                install(args.user, args.enable_kernel_control, False)
+            else:
+                remove(False)
+        finally:
+            os.close(lock)
         return 0
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
