@@ -165,7 +165,7 @@ def publish_install(files):
         raise ValueError(f"Files installed, but cleanup failed: {'; '.join(cleanup_errors)}")
 
 
-def install(user, enable_kernel, dry_run):
+def install(user, enable_kernel, dry_run, mac=False):
     account = pwd.getpwnam(user)
     if account.pw_uid == 0 or account.pw_gid == 0:
         raise ValueError("Choose an unprivileged desktop account")
@@ -174,6 +174,19 @@ def install(user, enable_kernel, dry_run):
         CONFIG / "controller.json": (json.dumps({"uid": account.pw_uid, "gid": account.pw_gid}).encode() + b"\n", 0o600),
         UNIT: ((SOURCE / "system/omafans.service").read_bytes(), 0o644),
     }
+    if mac:
+        if enable_kernel:
+            raise ValueError("The ThinkPad kernel option cannot be used on a Mac")
+        unit = files[UNIT][0].decode().replace("ThinkPad", "Apple SMC")
+        unit = unit.replace("omafans.py serve\n", "omafans.py serve --mac\n")
+        unit = unit.replace("omafans.py release\n", "omafans.py release --mac\n")
+        unit = "\n".join(line for line in unit.splitlines() if not line.startswith("ReadWritePaths="))
+        unit = unit.replace("ReadOnlyPaths=/sys", "ReadOnlyPaths=/sys\n"
+                            "ReadWritePaths=/sys/devices/platform/soc@200000000/28c600000.smc/macsmc-hwmon/hwmon")
+        if unit.count(" --mac\n") != 2:
+            raise ValueError("Unexpected system service template")
+        files[UNIT] = ((unit + "\n").encode(), 0o644)
+        print("Apple SMC dual-fan controller (experimental)")
     if enable_kernel:
         files[MODPROBE] = (KERNEL_OPTION, 0o644)
     for path in files:
@@ -238,11 +251,12 @@ def main(argv=None):
     parser.add_argument("action", choices=("install", "remove"))
     parser.add_argument("--user", help="Desktop account allowed to control the fan (required for install)")
     parser.add_argument("--enable-kernel-control", action="store_true")
+    parser.add_argument("--mac", action="store_true", help="Guarded Apple SMC dual-fan controller")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.action == "install" and not args.user:
         parser.error("install requires --user")
-    if args.action == "remove" and (args.user or args.enable_kernel_control):
+    if args.action == "remove" and (args.user or args.enable_kernel_control or args.mac):
         parser.error("remove accepts only --dry-run")
     # Same limit as the daemon: a root installer must not be the process that
     # already imported site. -S has to be on the command that started Python.
@@ -254,7 +268,7 @@ def main(argv=None):
     try:
         if args.dry_run:
             if args.action == "install":
-                install(args.user, args.enable_kernel_control, True)
+                install(args.user, args.enable_kernel_control, True, args.mac)
             else:
                 remove(True)
             return 0
@@ -270,7 +284,7 @@ def main(argv=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if args.action == "install":
-                install(args.user, args.enable_kernel_control, False)
+                install(args.user, args.enable_kernel_control, False, args.mac)
             else:
                 remove(False)
         finally:

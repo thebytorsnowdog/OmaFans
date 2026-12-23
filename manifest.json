@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "community.omafans",
   "name": "OmaFans",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "OmaFans contributors",
   "license": "MIT",
-  "description": "ThinkPad fan monitoring and control for Omarchy: automatic, manual and temperature-curve modes.",
+  "description": "Apple SMC and ThinkPad fan monitoring and control for Omarchy: automatic, manual and temperature-curve modes.",
   "kinds": [
     "bar-widget",
     "service"

@@ -25,6 +25,22 @@ class SetupTests(unittest.TestCase):
             item.stop()
         self.tmp.cleanup()
 
+    def test_mac_service_limits_writes_and_never_installs_thinkpad_options(self):
+        with patch.object(setup.pwd, "getpwnam", return_value=self.account), \
+                patch.object(setup, "systemctl", return_value=SimpleNamespace(returncode=3)), \
+                patch.object(setup, "publish_install") as publish, patch("builtins.print"):
+            setup.install("fixture", False, False, mac=True)
+            with self.assertRaises(ValueError):
+                setup.install("fixture", True, True, mac=True)
+        files = publish.call_args.args[0]
+        self.assertNotIn(setup.MODPROBE, files)
+        unit = files[setup.UNIT][0].decode()
+        self.assertIn("serve --mac", unit)
+        self.assertIn("release --mac", unit)
+        self.assertIn("ReadOnlyPaths=/sys", unit)
+        self.assertIn("macsmc-hwmon/hwmon", unit)
+        self.assertNotIn("thinkpad_hwmon", unit)
+
     def test_dry_run_changes_nothing_and_does_not_call_systemctl(self):
         with patch.object(setup.pwd, "getpwnam", return_value=self.account), patch.object(setup, "systemctl") as call, patch("builtins.print"):
             setup.install("fixture", True, True)

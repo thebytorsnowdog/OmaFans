@@ -30,6 +30,11 @@ Panel {
     triggeredOnStart: true
     onTriggered: root.resolveService()
   }
+  readonly property bool mac: service ? service.mac === true : false
+  function fanText(i) {
+    var speed = service && service.fanRpms ? service.fanRpms[i] : null
+    return "Fan " + (i + 1) + "   " + (typeof speed === "number" ? speed + " RPM" : "unavailable")
+  }
   readonly property bool available: service ? service.available : false
   readonly property bool serviceUp: service ? service.serviceUp : false
   readonly property bool controlEnabled: service ? service.controlEnabled : false
@@ -237,6 +242,7 @@ Panel {
   }
 
   function barLabel() {
+    if (mac) return "Fan " + (rpm === null ? "?" : Math.round(rpm)) + " · " + tempText()
     if (!serviceUp && !available) return "Fan —"
     if (mode === "manual" && percent !== null && percent !== undefined) return "Fan " + Math.round(Number(percent)) + "%"
     if (mode === "curve" && percent !== null && percent !== undefined) return "Fan " + Math.round(Number(percent)) + "%"
@@ -244,8 +250,9 @@ Panel {
   }
 
   function barTooltip() {
-    var lines = [ "OmaFans · " + mode.toUpperCase() ]
-    lines.push(rpmText() + " · " + tempText())
+    var lines = [ "OmaFans · " + (mac && !serviceUp ? "Apple SMC" : mode.toUpperCase()) ]
+    if (mac) lines.push(fanText(0), fanText(1), "SoC   " + tempText())
+    else lines.push(rpmText() + " · " + tempText())
     if (percent !== null && percent !== undefined) lines.push(Math.round(Number(percent)) + "% duty")
     if (cpuTemperature !== null && cpuTemperature !== undefined)
       lines.push(Math.round(Number(cpuTemperature)) + "°C CPU")
@@ -274,6 +281,7 @@ Panel {
     function toggle(): void { root.toggle() }
     function status(): string {
       return JSON.stringify({
+        mac: root.mac, fan_rpms: root.mac ? root.service.fanRpms : [],
         available: root.available,
         service: root.serviceUp,
         control_enabled: root.controlEnabled,
@@ -387,6 +395,7 @@ Panel {
               Text {
                 textFormat: Text.PlainText
                 text: {
+                  if (root.mac) return "Apple SMC · SoC " + root.tempText() + (root.serviceUp ? " · " + root.mode.toUpperCase() : "")
                   if (!root.serviceUp) return "HELPER UNAVAILABLE"
                   if (!root.available) return "NO FAN CONTROL"
                   var line = root.rpmText() + " · " + root.tempText()
@@ -403,6 +412,17 @@ Panel {
                 width: parent.width
               }
             }
+          }
+
+          Text {
+            visible: root.mac
+            width: parent.width
+            textFormat: Text.PlainText
+            text: root.fanText(0) + "\n" + root.fanText(1)
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            lineHeight: 1.5
           }
 
           Text {
@@ -449,9 +469,10 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          PanelSeparator { foreground: root.bar.foreground }
+          PanelSeparator { visible: !root.mac || root.serviceUp; foreground: root.bar.foreground }
 
           Column {
+            visible: !root.mac || root.serviceUp
             width: parent.width
             spacing: Style.space(10)
 

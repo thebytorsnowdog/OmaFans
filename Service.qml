@@ -6,6 +6,8 @@ Item {
   property var shell: null
   property var manifest: null
   property string omarchyPath: ""
+  property bool mac: false
+  property var fanRpms: []
   property bool available: false
   property bool serviceUp: false
   property bool controlEnabled: false
@@ -32,6 +34,8 @@ Item {
   property bool timedOut: false
 
   function unavailable(message) {
+    fanRpms = []
+    notice = ""
     available = false
     serviceUp = false
     controlEnabled = false
@@ -63,6 +67,7 @@ Item {
   }
 
   function setControl(payload) {
+    if (mac && (!serviceUp || (!controlEnabled && (!payload || payload.mode !== "auto")))) return false
     var data = JSON.stringify(payload)
     if (!data || data.length > 2048) return false
     var auto = !!payload && payload.mode === "auto"
@@ -135,6 +140,8 @@ Item {
       unavailable("OmaFans helper returned invalid status")
       return null
     }
+    mac = parsed.backend === "macsmc"
+    fanRpms = mac && Array.isArray(parsed.fan_rpms) ? parsed.fan_rpms : []
     available = parsed.available === true
     serviceUp = parsed.service === true
     controlEnabled = parsed.control_enabled === true
@@ -173,6 +180,7 @@ Item {
     target: "community.omafans.service"
     function status(): string {
       return JSON.stringify({ available: root.available, service: root.serviceUp,
+        mac: root.mac, fan_rpms: root.fanRpms,
         control_enabled: root.controlEnabled, mode: root.mode, rpm: root.rpm,
         percent: root.percent, temperature: root.temperature,
         cpu_temperature: root.cpuTemperature,

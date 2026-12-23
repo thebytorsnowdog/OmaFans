@@ -3,6 +3,55 @@
 [![Checks](https://github.com/thebytorsnowdog/OmaFans/actions/workflows/checks.yml/badge.svg)](https://github.com/thebytorsnowdog/OmaFans/actions/workflows/checks.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+## Apple Silicon option (mac-smc branch)
+
+This branch adds Apple SMC monitoring to the Omarchy 4 bar. The widget
+shows the faster fan's RPM and SoC temperature. Open it for both speeds.
+Zero RPM is a valid reading. A missing reading is shown as unavailable.
+The ThinkPad instructions below apply only to ThinkPads.
+
+### Install or update the Mac widget
+
+From a checkout of the `mac-smc` branch, run `bash scripts/mac-widget.sh`.
+The script backs up an existing standalone copy, keeps the same plugin ID
+and restarts the shell. It does not install a daemon. Check the readings
+with `python3 -I -S omafans.py status` and `omarchy-shell community.omafans.service status`.
+To restore a previous standalone copy, disable the plugin, move the new
+folder aside, restore the printed backup to the same location and enable it again.
+
+### Optional Mac controls
+
+**Experimental.** Monitoring was checked on a 14-inch M5 Max MacBook Pro
+running Linux 7.3.0-1-93-ARCH. Manual and Curve have fixture tests only.
+No physical target changes, thermal stress, suspend or recovery tests have
+been performed. A wrong setting can overheat or damage the computer.
+Keep firmware control unless you have reviewed and tested the driver.
+Never run two fan controllers.
+
+Control is restricted to the dual-fan SMC platform path in this branch,
+with the kernel target lease and device-tree thermal guard present.
+The two targets are calculated independently as a percentage of each
+fan's maximum RPM, clamped to its minimum. Curve uses the SoC die sensor.
+Auto requests zero targets, which this driver uses to release control.
+The app checks the target read-back. This does not prove physical cooling.
+Expired widget heartbeats request Auto after 15 seconds. If the daemon
+dies, its stop hook requests Auto and the kernel lease is a separate
+fallback. Missing or high SoC readings (85°C or above), stalled fans or
+write failures during control trigger a release attempt and latch a fault.
+Check the system journal and sensors before restarting after a fault.
+
+To opt in, follow [Verify the release inputs and run setup](#verify-the-release-inputs-and-run-setup)
+with the exact files from this branch. Replace the entire action line with
+`action=(install --user "$(id -un)" --mac)`. Never enable the ThinkPad
+kernel option on a Mac. Setup enables the service at boot. Start it with
+`sudo systemctl start omafans.service` and verify the status reports
+`backend=macsmc`, both fan readings and firmware Auto before changing mode.
+To stop and disable it, use `sudo systemctl disable --now omafans.service`.
+Check both targets and the journal for release errors. The ThinkPad
+recovery commands below do not apply to Apple hardware.
+
+## ThinkPad edition
+
 ThinkPad fan monitoring and control for the Omarchy 4 Quattro bar.
 
 OmaFans keeps the fan's RPM, temperature and mode in the bar, with a popup for

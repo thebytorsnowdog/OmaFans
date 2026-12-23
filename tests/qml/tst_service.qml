@@ -7,6 +7,19 @@ TestCase {
   Component { id: factory; Plugin.Service {} }
   property var service: null
   function init() { service = createTemporaryObject(factory, this) }
+  function test_mac_monitor_without_daemon() {
+    service.applyStatus(JSON.stringify({backend: "macsmc", available: true, service: false,
+      control_enabled: false, fan_rpms: [0, 2390], rpm: 2390, temperature: 53.7}), 0)
+    verify(service.mac)
+    verify(service.available)
+    compare(service.fanRpms[0], 0)
+    compare(service.fanRpms[1], 2390)
+    compare(service.temperature, 53.7)
+    verify(!service.setControl({mode: "manual"}))
+    service.unavailable("timeout")
+    compare(service.fanRpms.length, 0)
+    compare(service.temperature, null)
+  }
   function test_success_status() {
     service.applyStatus(JSON.stringify({ available: true, service: true,
       control_enabled: true, mode: "manual", rpm: 2400, percent: 43,

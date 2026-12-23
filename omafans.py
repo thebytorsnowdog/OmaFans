@@ -503,6 +503,133 @@ class Controller:
         return {**self.status(), "ok": good}
 
 
+MAC_HWMON = "/sys/devices/platform/soc@200000000/28c600000.smc/macsmc-hwmon/hwmon"
+
+
+class MacHardware:
+    """Read Apple SMC telemetry. Only the guarded dual-fan driver can take targets."""
+
+    def __init__(self, sysfs="/sys"):
+        self.sysfs = Path(sysfs)
+        devices = dict(Hardware(sysfs)._hwmon_devices())
+        self.root = devices.get("macsmc_hwmon")
+        self.die = devices.get("macsmc_soc_die")
+        self.available = self.root is not None
+
+    def temperature(self):
+        value = read_number(self.die / "temp1_input") if self.die else None
+        return value if plausible_temperature(value) and value > 0 else None
+
+    def fans(self, field):
+        if not self.root:
+            return [None, None]
+        return [read_number(self.root / f"fan{i}_{field}") for i in (1, 2)]
+
+    def control_ready(self, releasing=False):
+        if not self.root or self.root.parent != self.sysfs / Path(MAC_HWMON).relative_to("/sys"):
+            return False
+        lease = read_number(self.sysfs / "module/macsmc_hwmon/parameters/fan_lease_s")
+        if lease is None or (not releasing and not 10 <= lease <= 120):
+            return False
+        node = self.root / "of_node"
+        try:
+            guard = int.from_bytes((node / "apple,fan-guard-millicelsius").read_bytes(), "big")
+            if not 0 < guard <= 90000 or not (node / "apple,fan-guard-keys").read_bytes():
+                return False
+            if (self.root / "name").read_text().strip() != "macsmc_hwmon":
+                return False
+        except (OSError, UnicodeError):
+            return False
+        return all((node / f"fan-f{i-1}ac/apple,fan-manual-control").is_file()
+                   and (self.root / f"fan{i}_target").is_file()
+                   and not (self.root / f"fan{i}_target").is_symlink() for i in (1, 2))
+
+    def targets(self, values):
+        if not self.control_ready(releasing=values == [0, 0]):
+            return False
+        # A zero request releases a fan to the SMC. Always try both releases.
+        good = True
+        for i, value in enumerate(values, 1):
+            try:
+                fd = os.open(self.root / f"fan{i}_target", os.O_WRONLY | os.O_NOFOLLOW | os.O_TRUNC)
+                try:
+                    data = str(value).encode("ascii")
+                    if os.write(fd, data) != len(data):
+                        good = False
+                finally:
+                    os.close(fd)
+            except OSError:
+                good = False
+            if not good and value:
+                return False
+        return good and self.fans("target") == values
+
+
+class MacController(Controller):
+    """Reuse request validation and heartbeat expiry, never ThinkPad PWM writes."""
+
+    def __init__(self, hardware, clock=heartbeat_clock):
+        super().__init__(hardware, clock)
+        self.started = None
+
+    def safe(self):
+        self.started = None
+        self.state["mode"] = "auto"
+        self.last_heartbeat = None
+        self.auto_restored = self.hardware.targets([0, 0])
+        self.notice = "" if self.auto_restored else "SMC release unconfirmed"
+        return self.auto_restored
+
+    def tick(self):
+        hw = self.hardware
+        if self.fault:
+            if not self.auto_restored:
+                self.safe()
+            return False
+        if self.state["mode"] == "auto" or not self.lease_current(self.clock()):
+            if self.auto_restored and hw.fans("target") == [0, 0]:
+                return True
+            return self.safe() or self.fail("SMC release failed", restore=False)
+        temp = hw.temperature()
+        if temp is None or temp >= 85000:
+            return self.fail("SoC temperature missing or high")
+        limits = list(zip(hw.fans("min"), hw.fans("max"), hw.fans("input")))
+        if any(None in row or not (0 < row[0] < row[1] <= 20000 and 0 <= row[2] <= 20000)
+               for row in limits):
+            return self.fail("Invalid fan telemetry")
+        now = self.clock()
+        if self.started is None:
+            self.started = now
+        elif now - self.started >= 8 and any(speed == 0 for _, _, speed in limits):
+            return self.fail("Fan did not spin up")
+        percent = self.state["manual_percent"]
+        if self.state["mode"] == "curve":
+            percent = self.state["curve"][0][1]
+            for threshold, duty in self.state["curve"]:
+                if temp >= threshold * 1000:
+                    percent = duty
+        values = [max(low, math.ceil(high * percent / 100)) for low, high, _ in limits]
+        self.auto_restored = False
+        if not hw.targets(values):
+            return self.fail("SMC target verification failed")
+        return True
+
+    def status(self, online=True):
+        hw = self.hardware
+        fans = [v if v is not None and 0 <= v <= 20000 else None for v in hw.fans("input")]
+        temp = hw.temperature()
+        targets = hw.fans("target")
+        return {**self.state, "backend": "macsmc", "service": online,
+                "available": any(v is not None for v in fans) or temp is not None,
+                "control_enabled": online and not self.fault and hw.control_ready() and
+                                   temp is not None and temp < 85000 and None not in fans,
+                "firmware_auto": targets == [0, 0], "fan_rpms": fans,
+                "rpm": max((v for v in fans if v is not None), default=None),
+                "temperature": temp / 1000 if temp is not None else None,
+                "percent": None, "cpu_temperature": None, "error": self.error,
+                "notice": self.notice if online else "Monitoring only · Apple SMC"}
+
+
 def read_config(path=CONFIG_PATH):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -550,18 +677,20 @@ def drain_wakeup(fd):
         return
 
 
-def serve():
+def serve(mac=False):
     if os.geteuid() != 0:
         raise ValueError("The daemon must be started by its system service")
     config = read_config()
-    hw = Hardware()
+    hw = MacHardware() if mac else Hardware()
+    if mac and not hw.control_ready():
+        raise ValueError("Guarded dual-fan Apple SMC required")
     if not hw.control_ready():
         raise ValueError("Compatible ThinkPad hardware and fan_control=1 are required")
     runtime = Path(SOCKET_PATH).parent
     info = runtime.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise ValueError("Unsafe runtime directory")
-    controller = Controller(hw)
+    controller = MacController(hw) if mac else Controller(hw)
     if not controller.tick() and not controller.sensor_recoverable:
         raise ValueError(controller.error)
     running = True
@@ -621,6 +750,10 @@ def serve():
 
 def offline_status():
     hw = Hardware()
+    if not hw.available:
+        smc = MacHardware()
+        if smc.available:
+            return MacController(smc).status(online=False)
     result = Controller(hw).status()
     result.update(service=False, control_enabled=False, mode="auto", error="",
                   notice="OmaFans daemon unavailable; monitoring only")
@@ -691,6 +824,7 @@ def client_main(argv=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("serve", "release", "status", "heartbeat", "set"))
+    parser.add_argument("--mac", action="store_true")
     parser.add_argument("settings", nargs="?")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     try:
@@ -699,15 +833,16 @@ def main(argv=None):
         if os.geteuid() != 0:
             raise ValueError("Root privileges required for the system daemon")
         if args.command == "release":
-            hw = Hardware()
+            mac = args.mac
+            hw = MacHardware() if mac else Hardware()
             if not hw.available:
                 return 0
-            controller = Controller(hw)
+            controller = MacController(hw) if mac else Controller(hw)
             safe = controller.safe()
             if controller.notice:
                 print(f"OmaFans: {controller.notice}", file=sys.stderr)
             return 0 if safe else 1
-        return serve()
+        return serve(mac=True) if args.mac else serve()
     except (ValueError, OSError) as exc:
         print(f"OmaFans: {exc}", file=sys.stderr)
         return 1
