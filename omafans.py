@@ -515,6 +515,7 @@ class MacHardware:
         self.root = devices.get("macsmc_hwmon")
         self.die = devices.get("macsmc_soc_die")
         self.available = self.root is not None
+        self.target_error = ""
 
     def temperature(self):
         value = read_number(self.die / "temp1_input") if self.die else None
@@ -545,24 +546,39 @@ class MacHardware:
                    and not (self.root / f"fan{i}_target").is_symlink() for i in (1, 2))
 
     def targets(self, values):
-        if not self.control_ready(releasing=values == [0, 0]):
+        self.target_error = ""
+        releasing = values == [0, 0]
+        if not self.control_ready(releasing=releasing):
+            self.target_error = "SMC control prerequisites unavailable"
             return False
-        # A zero request releases a fan to the SMC. Always try both releases.
-        good = True
+        errors = []
         for i, value in enumerate(values, 1):
+            stage = "open"
             try:
                 fd = os.open(self.root / f"fan{i}_target", os.O_WRONLY | os.O_NOFOLLOW | os.O_TRUNC)
                 try:
+                    stage = "write"
                     data = str(value).encode("ascii")
                     if os.write(fd, data) != len(data):
-                        good = False
+                        errors.append(f"fan {i} short write at {value} RPM")
                 finally:
                     os.close(fd)
-            except OSError:
-                good = False
-            if not good and value:
-                return False
-        return good and self.fans("target") == values
+            except OSError as exc:
+                errors.append(f"fan {i} {stage} {value} RPM: {exc.strerror or str(exc)} (errno {exc.errno})")
+            if errors and not releasing:
+                break
+        if errors:
+            self.target_error = "SMC " + "; ".join(errors)
+            return False
+        # Only retry reads. A rejected write must immediately trigger release.
+        for attempt in range(6):
+            if attempt:
+                time.sleep(0.05)
+            observed = self.fans("target")
+            if observed == values:
+                return True
+        self.target_error = f"SMC requested {values} RPM, read {observed} RPM after 250 ms"
+        return False
 
 
 class MacController(Controller):
@@ -577,7 +593,7 @@ class MacController(Controller):
         self.state["mode"] = "auto"
         self.last_heartbeat = None
         self.auto_restored = self.hardware.targets([0, 0])
-        self.notice = "" if self.auto_restored else "SMC release unconfirmed"
+        self.notice = "" if self.auto_restored else "SMC release unconfirmed: " + self.hardware.target_error
         return self.auto_restored
 
     def tick(self):
@@ -611,7 +627,7 @@ class MacController(Controller):
         values = [max(low, math.ceil(high * percent / 100)) for low, high, _ in limits]
         self.auto_restored = False
         if not hw.targets(values):
-            return self.fail("SMC target verification failed")
+            return self.fail(hw.target_error)
         return True
 
     def status(self, online=True):

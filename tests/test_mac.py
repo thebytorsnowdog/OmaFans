@@ -74,6 +74,41 @@ class MacTests(unittest.TestCase):
             self.assertFalse(self.mode("manual")["ok"])
         self.assertEqual(self.hw.fans("target"), [0, 0])
 
+    def test_delayed_target_reads_never_repeat_writes(self):
+        with patch.object(self.hw, "fans", side_effect=[[0, 0], [3950, 0], [3950, 3900]]), \
+                patch.object(app.time, "sleep") as sleep, patch.object(app.os, "write", wraps=app.os.write) as write:
+            self.assertTrue(self.hw.targets([3950, 3900]))
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_persistent_mismatch_requires_release(self):
+        original = self.hw.fans
+        def lag(field):
+            values = original(field)
+            if field == "target" and values[1]:
+                values[1] -= 1
+            return values
+        with patch.object(self.hw, "fans", side_effect=lag), patch.object(app.time, "sleep") as sleep:
+            reply = self.mode("manual")
+        self.assertFalse(reply["ok"])
+        self.assertIn("requested [3950, 3900] RPM, read [3950, 3899]", reply["error"])
+        self.assertEqual(sleep.call_count, 5)
+        self.assertEqual(self.hw.fans("target"), [0, 0])
+        self.assertFalse(reply["control_enabled"])
+
+    def test_write_error_retains_fan_and_errno_after_release(self):
+        original = app.os.write
+        def denied(fd, data):
+            if data == b"3900":
+                raise OSError(16, "Device or resource busy")
+            return original(fd, data)
+        with patch.object(app.os, "write", side_effect=denied), patch.object(app.time, "sleep") as sleep:
+            reply = self.mode("manual")
+        self.assertIn("fan 2 write 3900 RPM", reply["error"])
+        self.assertIn("errno 16", reply["error"])
+        sleep.assert_not_called()
+        self.assertTrue(reply["firmware_auto"])
+
     def test_hot_releases(self):
         self.assertTrue(self.mode("curve")["ok"])
         self.temp.write_text("85000")
